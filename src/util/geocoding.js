@@ -33,12 +33,21 @@ export async function reverseGeocode(latitude, longitude) {
   try {
     const url = `${NOMINATIM_URL}?lat=${lat}&lon=${lng}&format=json&addressdetails=1&zoom=16`;
 
-    const response = await fetch(url, {
-      headers: {
-        'User-Agent': USER_AGENT,
-        'Accept-Language': 'en',
-      },
-    });
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 8000);
+
+    let response;
+    try {
+      response = await fetch(url, {
+        signal: controller.signal,
+        headers: {
+          'User-Agent': USER_AGENT,
+          'Accept-Language': 'en',
+        },
+      });
+    } finally {
+      clearTimeout(timeoutId);
+    }
 
     if (!response.ok) {
       throw new Error(`Nominatim API error: ${response.status}`);
@@ -56,7 +65,8 @@ export async function reverseGeocode(latitude, longitude) {
 
     logger.info('Reverse geocoded location', {
       coordinates: cacheKey,
-      area: result.areaName
+      city: result.city,
+      area: result.areaName,
     });
 
     return result;
@@ -82,35 +92,42 @@ export async function reverseGeocode(latitude, longitude) {
 function parseNominatimResponse(data, lat, lng) {
   const address = data.address || {};
 
-  // Try to get the most useful area name
-  const areaName =
-    address.neighbourhood ||
-    address.suburb ||
-    address.quarter ||
-    address.village ||
-    address.town ||
-    address.city_district ||
-    address.district ||
-    null;
-
+  // City-level entity. address.town is Nominatim's equivalent of address.city for
+  // smaller municipalities — treat them as peers in the same tier so address.town
+  // never also populates areaName (which would produce "Springfield, Springfield").
+  // address.city_district covers major Indian cities where address.city is absent.
   const city =
     address.city ||
     address.town ||
     address.municipality ||
+    address.city_district ||
     address.county ||
     null;
+
+  // Sub-city area: neighbourhood/suburb preferred. village/district only when
+  // there is no city-level entity (rural areas). Guard against the case where
+  // the same string would appear in both slots (e.g. a small town that is both
+  // the area name and the city name).
+  const rawArea =
+    address.neighbourhood ||
+    address.suburb ||
+    address.quarter ||
+    (!city ? (address.village || address.district || null) : null) ||
+    null;
+
+  const areaName = (rawArea && rawArea !== city) ? rawArea : null;
 
   const state = address.state || null;
   const country = address.country || null;
 
-  // Build a readable location string
+  // Build a readable location string with no duplicate segments
   let fullAddress = '';
   if (areaName && city) {
     fullAddress = `${areaName}, ${city}`;
   } else if (city) {
     fullAddress = city;
-  } else if (areaName) {
-    fullAddress = areaName;
+  } else if (rawArea) {
+    fullAddress = rawArea;
   }
 
   if (country && fullAddress) {

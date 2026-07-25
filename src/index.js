@@ -750,6 +750,14 @@ async function handleLocationMessage(location, userContext, userId) {
   // Fetch weather for the location
   const weather = await getWeather(latitude, longitude);
 
+  // Always sync lastCity from GPS when we have a resolved city name.
+  // Without this, a stale text-mentioned city (e.g. "Delhi" from a previous
+  // message) would override the GPS city anchor in buildContext even after the
+  // user physically shares their Mumbai coordinates.
+  if (locationData?.city) {
+    userContext.lastCity = locationData.city;
+  }
+
   // If the user has moved cities, the prior conversation history is stale —
   // it would inject the OLD city's recommendations into every future prompt
   // and the model would keep recommending places from the wrong city. Drop

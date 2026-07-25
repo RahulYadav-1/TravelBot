@@ -301,6 +301,17 @@ function buildContext(userContext) {
       parts.push(`🌐 ALSO ASKING ABOUT: ${userContext.lastCity}`);
       activeCityForAnchor = userContext.lastCity;
     }
+  } else if (userContext.locationData?.coordinates) {
+    // GPS was received but reverse geocoding failed to resolve a name.
+    // Still tell Gemini we have coordinates so it doesn't ask the user to share location again.
+    const { lat, lng } = userContext.locationData.coordinates;
+    parts.push(`📍 LOCATION (GPS received — name unresolved): ${lat.toFixed(4)}, ${lng.toFixed(4)}`);
+    if (userContext.lastCity) {
+      parts.push(`📍 NEAREST KNOWN CITY: ${userContext.lastCity}`);
+      activeCityForAnchor = userContext.lastCity;
+    } else {
+      parts.push(`⚠️ Could not resolve city name from coordinates. Ask user what city/area they are in.`);
+    }
   } else if (userContext.lastCity) {
     parts.push(`📍 CITY (mentioned, not GPS): ${userContext.lastCity}`);
     activeCityForAnchor = userContext.lastCity;
@@ -637,7 +648,10 @@ Respond naturally as Amiplore. Remember the rules.`;
  * Handle location received
  */
 export async function handleLocationReceived({ locationData, userContext, isUpdate }) {
-  const location = locationData?.fullAddress || 'your area';
+  const location = locationData?.fullAddress ||
+    (locationData?.coordinates
+      ? `${locationData.coordinates.lat.toFixed(4)}, ${locationData.coordinates.lng.toFixed(4)}`
+      : 'your area');
 
   if (isUpdate) {
     return getTravelReply({
