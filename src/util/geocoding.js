@@ -33,20 +33,25 @@ export async function reverseGeocode(latitude, longitude) {
   try {
     const url = `${NOMINATIM_URL}?lat=${lat}&lon=${lng}&format=json&addressdetails=1&zoom=16`;
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 8000);
-
+    // Nominatim enforces 1 req/sec. On 429 retry once after 2 s.
     let response;
-    try {
-      response = await fetch(url, {
-        signal: controller.signal,
-        headers: {
-          'User-Agent': USER_AGENT,
-          'Accept-Language': 'en',
-        },
-      });
-    } finally {
-      clearTimeout(timeoutId);
+    for (let attempt = 0; attempt <= 1; attempt++) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 8000);
+      try {
+        response = await fetch(url, {
+          signal: controller.signal,
+          headers: {
+            'User-Agent': USER_AGENT,
+            'Accept-Language': 'en',
+          },
+        });
+      } finally {
+        clearTimeout(timeoutId);
+      }
+      if (response.status !== 429) break;
+      logger.warn('Nominatim rate limited, retrying after 2s');
+      await new Promise((r) => setTimeout(r, 2000));
     }
 
     if (!response.ok) {
