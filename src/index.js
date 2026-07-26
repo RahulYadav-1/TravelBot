@@ -8,7 +8,6 @@
 import 'dotenv/config';
 import {
   makeWASocket,
-  useMultiFileAuthState,
   DisconnectReason,
   makeInMemoryStore,
   fetchLatestBaileysVersion,
@@ -27,14 +26,15 @@ import {
   getFallbackMessage,
   getQueueStats,
 } from './ai/gemini.js';
-import path from 'node:path';
 import { TTLMap } from './util/ttlMap.js';
-import { PersistentStore } from './util/storage.js';
 import { deduplicator } from './util/dedupe.js';
 import { reverseGeocode, getLocationDisplay } from './util/geocoding.js';
 import { getWeather } from './util/weather.js';
 import { extractCity } from './util/cityExtractor.js';
 import { parseOptions, extractOrdinalReference, findReferencedOption } from './util/optionParser.js';
+import { connectDB, getDB, closeDB } from './util/database.js';
+import { useMongoDBAuthState } from './util/mongoAuthState.js';
+import { MongoUserStore } from './util/mongoUserStore.js';
 import logger from './util/logger.js';
 
 // =============================================================================
@@ -42,13 +42,9 @@ import logger from './util/logger.js';
 // =============================================================================
 
 const PORT = parseInt(process.env.PORT, 10) || 3000;
-const DATA_PATH = process.env.DATA_PATH || '/app/data';
 const USER_COOLDOWN_MS = parseInt(process.env.USER_COOLDOWN_MS, 10) || 2000;
-// 8-hour session window. Long enough that a traveler returning from sightseeing
-// still finds their context (location, preferences, history) intact without
-// re-sharing. Persistent registry survives beyond this anyway.
 const USER_MEMORY_TTL = 8 * 60 * 60 * 1000;
-const MAX_CONVERSATION_HISTORY = 14; // Store last 14 messages — keeps option-3 recall window wider
+const MAX_CONVERSATION_HISTORY = 10;
 
 // Baileys logger (silent to reduce noise)
 const baileysLogger = pino({ level: 'silent' });
@@ -62,20 +58,11 @@ let sock = null;
 let pendingQR = null;   // latest QR string, served via /qr for first-time setup
 const startTime = Date.now();
 
-// User memory: ephemeral session data (30-min TTL). On miss, hydrated from
-// the persistent registry. Holds session-only fields like hasGreeted,
-// sessionStartedAt, and the live messageCount.
+// User memory: ephemeral session data (8hr TTL). On miss, hydrated from MongoDB.
 const userMemory = new TTLMap(USER_MEMORY_TTL);
 
-// Persistent user registry. Survives restarts. Holds long-lived fields:
-// savedPlaces, preferences, travelStyle, lastCity, locationData, weather,
-// conversationHistory (last N), lastTopic, lastIntent, firstSeenAt, lastSeenAt.
-// Default TTL Infinity (no automatic expiry); we manage staleness via lastSeenAt.
-const userRegistry = new PersistentStore({
-  filePath: path.join(DATA_PATH, 'users.json'),
-  defaultTTL: Infinity,
-  flushDebounceMs: 500,
-});
+// Persistent user registry backed by MongoDB — initialised in main().
+let userRegistry = null;
 
 // User cooldowns: stores lastReplyAt timestamp
 const userCooldowns = new TTLMap(USER_COOLDOWN_MS * 2);
@@ -321,11 +308,10 @@ function saveLastSuggestion(userContext) {
 // =============================================================================
 
 async function connectToWhatsApp() {
-  const authPath = `${DATA_PATH}/baileys_auth`;
-  const { state, saveCreds } = await useMultiFileAuthState(authPath);
+  const { state, saveCreds } = await useMongoDBAuthState(getDB());
   const { version } = await fetchLatestBaileysVersion();
 
-  logger.info('Connecting to WhatsApp', { version, authPath });
+  logger.info('Connecting to WhatsApp', { version });
 
   sock = makeWASocket({
     version,
@@ -479,13 +465,17 @@ async function processMessage(msg, userId) {
     }
   }
 
+  // WhatsApp display name (available on most messages)
+  const pushName = msg.pushName?.trim() || null;
+  // Phone number stripped from JID (e.g. "919876543210@s.whatsapp.net" → "919876543210")
+  const phoneNumber = userId.split('@')[0];
+
   // Get or create user context
   let userContext = userMemory.get(userId) || {};
   const isFirstEverMessage = !userRegistry.has(userId);
   const registryData = userRegistry.get(userId) || {};
 
-  // Initialize new session if needed. Hydrates from the persistent registry
-  // so a returning user (after process restart, deploy, or session expiry)
+  // Initialize new session if needed. Hydrates from MongoDB so a returning user
   // sees their saved places, preferences, location, and recent conversation.
   if (!userContext.sessionStartedAt) {
     userContext = {
@@ -494,6 +484,8 @@ async function processMessage(msg, userId) {
       isNewUser: isFirstEverMessage,
       messageCount: 0,
       hasGreeted: false,
+      name: pushName || registryData.name || null,
+      phoneNumber,
       conversationHistory: userContext.conversationHistory || registryData.conversationHistory || [],
       savedPlaces: registryData.savedPlaces || [],
       preferences: { ...userContext.preferences, ...registryData.preferences },
@@ -516,12 +508,19 @@ async function processMessage(msg, userId) {
     // Register user (seed with full context shape so subsequent reads are stable)
     if (isFirstEverMessage) {
       userRegistry.set(userId, {
+        phoneNumber,
+        name: pushName,
         firstSeenAt: Date.now(),
         savedPlaces: [],
         preferences: {},
       });
-      logger.info('New user registered', { userId });
+      logger.info('New user registered', { userId, name: pushName, phoneNumber });
     }
+  }
+
+  // Keep name fresh — WhatsApp users sometimes change their display name
+  if (pushName && pushName !== userContext.name) {
+    userContext.name = pushName;
   }
 
   // Increment message count
@@ -847,7 +846,14 @@ function persistUserContext(userId, userContext) {
   const currentRegistry = userRegistry.get(userId) || {};
   userRegistry.set(userId, {
     ...currentRegistry,
+    // Identity
+    phoneNumber: userContext.phoneNumber || currentRegistry.phoneNumber,
+    name: userContext.name || currentRegistry.name,
+    // Timestamps
+    firstSeenAt: currentRegistry.firstSeenAt || Date.now(),
     lastSeenAt: Date.now(),
+    totalMessages: (currentRegistry.totalMessages || 0) + 1,
+    // Travel context
     savedPlaces: userContext.savedPlaces,
     preferences: userContext.preferences,
     travelStyle: userContext.travelStyle,
@@ -856,8 +862,6 @@ function persistUserContext(userId, userContext) {
     weather: userContext.weather,
     lastTopic: userContext.lastTopic,
     lastIntent: userContext.lastIntent,
-    // Persist conversation history so continuity survives restarts.
-    // MAX_CONVERSATION_HISTORY already caps the array length upstream.
     conversationHistory: userContext.conversationHistory || [],
   });
 }
@@ -952,8 +956,8 @@ async function shutdown(signal) {
   }
 
   userMemory.destroy();
-  userRegistry.destroy();
   deduplicator.destroy();
+  await closeDB();
 
   logger.info('Cleanup complete, exiting');
   process.exit(0);
@@ -967,8 +971,6 @@ process.on('uncaughtException', (error) => {
     error: error.message,
     stack: error.stack,
   });
-  // Best-effort flush before crashing so we don't lose recent writes.
-  try { userRegistry.flushSync(); } catch (_) { /* already crashing */ }
   process.exit(1);
 });
 
@@ -986,14 +988,13 @@ async function main() {
   logger.info('Starting Amiplore WhatsApp Bot (Baileys)', {
     nodeVersion: process.version,
     port: PORT,
-    dataPath: DATA_PATH,
     cooldownMs: USER_COOLDOWN_MS,
   });
 
-  // Load persistent user state BEFORE serving any traffic so returning users
-  // are recognised on the very first message after a restart.
-  userRegistry.load();
-  logger.info('User registry loaded', { users: userRegistry.size });
+  // Connect to MongoDB and initialise the user registry.
+  const db = await connectDB();
+  userRegistry = new MongoUserStore(db.collection('users'));
+  await userRegistry.load();
 
   app.listen(PORT, '0.0.0.0', () => {
     logger.info('Health server listening', { port: PORT });
