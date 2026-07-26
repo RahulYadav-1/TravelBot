@@ -503,6 +503,14 @@ async function processMessage(msg, userId) {
       lastIntent: userContext.lastIntent || registryData.lastIntent,
     };
 
+    // On a new session, re-anchor lastCity to the GPS city so a city the user
+    // mentioned in a PREVIOUS session doesn't bleed into this one and cause
+    // buildContext to treat an unrelated city as the active recommendation anchor.
+    const gpsCity = userContext.locationData?.city;
+    if (gpsCity && userContext.lastCity !== gpsCity) {
+      userContext.lastCity = gpsCity;
+    }
+
     // Register user (seed with full context shape so subsequent reads are stable)
     if (isFirstEverMessage) {
       userRegistry.set(userId, {
