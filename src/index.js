@@ -59,6 +59,7 @@ const baileysLogger = pino({ level: 'silent' });
 
 let isReady = false;
 let sock = null;
+let pendingQR = null;   // latest QR string, served via /qr for first-time setup
 const startTime = Date.now();
 
 // User memory: ephemeral session data (30-min TTL). On miss, hydrated from
@@ -348,7 +349,8 @@ async function connectToWhatsApp() {
 
     // QR Code received
     if (qr) {
-      logger.info('QR Code received - scan with WhatsApp');
+      pendingQR = qr;
+      logger.info('QR Code received - scan with WhatsApp (also available at GET /qr)');
       console.log('\n========== SCAN THIS QR CODE ==========\n');
       qrcode.generate(qr, { small: true });
       console.log('\n========================================\n');
@@ -870,6 +872,32 @@ app.get('/', (req, res) => {
   res.send('Amiplore WhatsApp Bot is running! 🌍');
 });
 
+// Serves the latest WhatsApp QR code as an HTML page with an embedded image.
+// Open this in a browser during first-time setup to scan without needing terminal access.
+// Once connected (isReady = true) this endpoint returns 204 No Content.
+app.get('/qr', async (req, res) => {
+  if (isReady) {
+    return res.status(204).send();
+  }
+  if (!pendingQR) {
+    return res.status(503).send('QR not yet generated — bot is still starting up. Refresh in a few seconds.');
+  }
+  try {
+    const qrLib = await import('qrcode');
+    const imgDataUrl = await qrLib.default.toDataURL(pendingQR, { width: 300, margin: 2 });
+    res.send(`<!DOCTYPE html><html><head><title>Amiplore QR</title>
+<meta http-equiv="refresh" content="20">
+<style>body{display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;font-family:sans-serif;background:#f5f5f5}
+img{border:8px solid #25D366;border-radius:12px}p{color:#555;margin-top:16px}</style></head>
+<body><h2>Scan with WhatsApp</h2>
+<img src="${imgDataUrl}" alt="WhatsApp QR Code"/>
+<p>Page auto-refreshes every 20s. Once scanned, this page shows no QR.</p></body></html>`);
+  } catch {
+    // qrcode npm package not installed — fall back to plain text
+    res.type('text').send(`QR data (paste into a QR generator):\n\n${pendingQR}`);
+  }
+});
+
 app.get('/health', (req, res) => {
   const queueStats = getQueueStats();
 
@@ -912,11 +940,11 @@ async function shutdown(signal) {
 
   if (sock) {
     try {
-      // Bound the Baileys teardown so a broken connection can't stall us.
-      await Promise.race([
-        sock.logout(),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('logout timeout')), 8000)),
-      ]);
+      // Close the WebSocket WITHOUT calling logout() — logout() deregisters the
+      // device on WhatsApp's servers, forcing a QR re-scan on next startup.
+      // We just want to drop the TCP connection; auth state is already on disk.
+      sock.ev.removeAllListeners();
+      sock.ws?.close();
       logger.info('WhatsApp socket closed');
     } catch (error) {
       logger.warn('Socket close skipped', { error: error.message });
