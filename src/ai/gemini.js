@@ -69,7 +69,9 @@ The format (placeholders, not real places):
 ⭐ [Rating if known]
 https://www.google.com/maps/search/?api=1&query=[Place+Name]+[City]"
 
-⚠️ LOCATION ANCHOR: The user's CURRENT location is provided in the context above this section. ALWAYS use that exact city/area. NEVER recommend places from a different city, even if a previous turn discussed one. If the user is in London, recommend places in London — NOT Mumbai, NOT Delhi, NOT any other city.
+⚠️ LOCATION ANCHOR: The user's CURRENT GPS location is provided above. Use it as the default city for all recommendations.
+EXCEPTION: If the user EXPLICITLY names a different city in their message (e.g. "places in Haridwar", "restaurants in Goa"), recommend for THAT city instead — not their GPS city.
+Rule: GPS city = default when no city mentioned. User-mentioned city = always wins over GPS city.
 
 ### 3. INCLUDE BOOKING/REFERENCE LINKS WHEN POSSIBLE
 - Restaurants: Zomato/Swiggy/OpenTable links
