@@ -871,6 +871,18 @@ app.get('/', (req, res) => {
   res.send('Amiplore WhatsApp Bot (Twilio) is running! 🌍');
 });
 
+// Meta Cloud API webhook verification (GET)
+app.get('/webhook', (req, res) => {
+  const mode = req.query['hub.mode'];
+  const token = req.query['hub.verify_token'];
+  const challenge = req.query['hub.challenge'];
+  if (mode === 'subscribe' && token === process.env.META_VERIFY_TOKEN) {
+    logger.info('Meta webhook verified');
+    return res.status(200).send(challenge);
+  }
+  res.sendStatus(403);
+});
+
 app.post('/webhook', twilioSignatureMiddleware, handleInboundWebhook);
 
 app.get('/health', (req, res) => {

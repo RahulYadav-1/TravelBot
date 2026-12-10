@@ -29,5 +29,7 @@ services:
         value: 50
       - key: VALIDATE_TWILIO_SIGNATURE
         value: true
+      - key: META_VERIFY_TOKEN
+        sync: false
       - key: SENTRY_DSN
         sync: false
