@@ -1,4 +1,4 @@
-# WhatsApp Travel Bot Dockerfile (Baileys - lightweight)
+# WhatsApp Travel Bot Dockerfile (Twilio - lightweight, webhook-driven)
 FROM node:20-alpine
 
 ENV NODE_ENV=production

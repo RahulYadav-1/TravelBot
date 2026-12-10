@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Amiplore Admin</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      background: #0d1117;
+      color: #c9d1d9;
+      min-height: 100vh;
+    }
+
+    header {
+      background: #161b22;
+      border-bottom: 1px solid #21262d;
+      padding: 16px 28px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .logo { display: flex; align-items: center; gap: 10px; }
+    .logo-icon {
+      width: 32px; height: 32px;
+      background: linear-gradient(135deg, #25d366, #128c7e);
+      border-radius: 8px;
+      display: flex; align-items: center; justify-content: center;
+      font-size: 18px;
+    }
+    .logo h1 { font-size: 18px; font-weight: 600; color: #f0f6fc; }
+    .logo span { font-size: 12px; color: #8b949e; margin-left: 4px; }
+
+    .status-badge {
+      display: flex; align-items: center; gap: 6px;
+      font-size: 13px;
+      padding: 4px 10px;
+      border-radius: 20px;
+      background: #1c2a1e;
+      border: 1px solid #2d5a2d;
+      color: #3fb950;
+    }
+    .status-badge.offline { background: #2a1c1c; border-color: #5a2d2d; color: #f85149; }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+
+    main { padding: 28px; max-width: 1200px; margin: 0 auto; }
+
+    .refresh-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 20px;
+    }
+    .refresh-row span { font-size: 12px; color: #8b949e; }
+    button.refresh-btn {
+      background: #21262d;
+      border: 1px solid #30363d;
+      color: #c9d1d9;
+      padding: 6px 14px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    button.refresh-btn:hover { background: #30363d; }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+      gap: 16px;
+      margin-bottom: 28px;
+    }
+
+    .card {
+      background: #161b22;
+      border: 1px solid #21262d;
+      border-radius: 10px;
+      padding: 20px;
+    }
+
+    .card-label {
+      font-size: 12px;
+      color: #8b949e;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      margin-bottom: 8px;
+    }
+
+    .card-value {
+      font-size: 28px;
+      font-weight: 700;
+      color: #f0f6fc;
+      line-height: 1;
+    }
+
+    .card-sub {
+      font-size: 12px;
+      color: #8b949e;
+      margin-top: 6px;
+    }
+
+    .card-value.green { color: #3fb950; }
+    .card-value.yellow { color: #d29922; }
+    .card-value.red { color: #f85149; }
+    .card-value.blue { color: #58a6ff; }
+
+    .section { margin-bottom: 28px; }
+    .section h2 {
+      font-size: 14px;
+      font-weight: 600;
+      color: #8b949e;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      margin-bottom: 14px;
+    }
+
+    .table-wrap {
+      background: #161b22;
+      border: 1px solid #21262d;
+      border-radius: 10px;
+      overflow: hidden;
+    }
+
+    table { width: 100%; border-collapse: collapse; }
+    th {
+      text-align: left;
+      font-size: 12px;
+      font-weight: 600;
+      color: #8b949e;
+      padding: 10px 16px;
+      background: #161b22;
+      border-bottom: 1px solid #21262d;
+    }
+    td {
+      padding: 10px 16px;
+      font-size: 13px;
+      border-bottom: 1px solid #0d1117;
+      color: #c9d1d9;
+    }
+    tr:last-child td { border-bottom: none; }
+    tr:hover td { background: #1c2128; }
+
+    .bar-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .bar-label { width: 120px; font-size: 13px; color: #c9d1d9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .bar-track {
+      flex: 1;
+      height: 8px;
+      background: #21262d;
+      border-radius: 4px;
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      background: linear-gradient(90deg, #25d366, #128c7e);
+      border-radius: 4px;
+      transition: width 0.5s ease;
+    }
+    .bar-count { font-size: 12px; color: #8b949e; width: 36px; text-align: right; }
+
+    #loading {
+      display: flex; align-items: center; justify-content: center;
+      height: 200px; color: #8b949e; font-size: 14px;
+    }
+    #error-msg {
+      display: none;
+      background: #2a1c1c;
+      border: 1px solid #5a2d2d;
+      border-radius: 8px;
+      padding: 14px 18px;
+      color: #f85149;
+      margin-bottom: 20px;
+      font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+
+<header>
+  <div class="logo">
+    <div class="logo-icon">🌍</div>
+    <h1>Amiplore <span>Admin</span></h1>
+  </div>
+  <div id="wa-status" class="status-badge offline">
+    <span class="dot"></span>
+    <span>Checking…</span>
+  </div>
+</header>
+
+<main>
+  <div class="refresh-row">
+    <span id="last-updated">—</span>
+    <button class="refresh-btn" onclick="loadData()">↻ Refresh</button>
+  </div>
+
+  <div id="error-msg"></div>
+
+  <div id="loading">Loading dashboard…</div>
+
+  <div id="dashboard" style="display:none">
+
+    <div class="grid" id="kpi-grid"></div>
+
+    <div class="grid" style="grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));">
+      <div class="section">
+        <h2>Top Interests</h2>
+        <div class="table-wrap" style="padding:16px;">
+          <div id="interests-bars">—</div>
+        </div>
+      </div>
+
+      <div class="section">
+        <h2>Top Cities</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>#</th><th>City</th><th>Users</th></tr></thead>
+            <tbody id="cities-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="section">
+      <h2>Recent Users</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Name / Phone</th>
+              <th>City</th>
+              <th>Messages</th>
+              <th>Saves</th>
+              <th>Last Seen</th>
+            </tr>
+          </thead>
+          <tbody id="users-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+  </div>
+</main>
+
+<script>
+  async function loadData() {
+    document.getElementById('loading').style.display = 'none';
+    document.getElementById('error-msg').style.display = 'none';
+
+    let data;
+    try {
+      const r = await fetch('/admin/data');
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      data = await r.json();
+    } catch (e) {
+      document.getElementById('error-msg').textContent = 'Could not load data: ' + e.message;
+      document.getElementById('error-msg').style.display = 'block';
+      return;
+    }
+
+    // WhatsApp status
+    const badge = document.getElementById('wa-status');
+    if (data.whatsapp?.connected) {
+      badge.className = 'status-badge';
+      badge.innerHTML = '<span class="dot"></span><span>WhatsApp Connected</span>';
+    } else {
+      badge.className = 'status-badge offline';
+      badge.innerHTML = '<span class="dot"></span><span>WhatsApp Offline</span>';
+    }
+
+    // Last updated
+    document.getElementById('last-updated').textContent =
+      'Last updated: ' + new Date().toLocaleTimeString();
+
+    // KPIs
+    const sat = data.feedback?.satisfactionRate || 'N/A';
+    const satColor = sat === 'N/A' ? 'blue' : parseInt(sat) >= 70 ? 'green' : parseInt(sat) >= 40 ? 'yellow' : 'red';
+    const kpis = [
+      { label: 'Total Users', value: data.users?.total ?? 0, sub: `${data.users?.activeSessions ?? 0} active sessions`, color: 'blue' },
+      { label: "Messages Today", value: data.messages?.today ?? 0, sub: `limit: ${data.messages?.dailyLimit ?? 50}/user`, color: 'blue' },
+      { label: 'All-Time Messages', value: data.messages?.allTime ?? 0, sub: 'across all users', color: 'blue' },
+      { label: 'Satisfaction Rate', value: sat, sub: `${data.feedback?.positive ?? 0}👍  ${data.feedback?.negative ?? 0}👎`, color: satColor },
+      { label: 'AI Queue', value: data.ai?.pending ?? 0, sub: `${data.ai?.concurrency ?? 3} concurrent`, color: 'blue' },
+      { label: 'Uptime', value: data.uptime || '—', sub: 'since last restart', color: 'green' },
+    ];
+
+    document.getElementById('kpi-grid').innerHTML = kpis.map(k => `
+      <div class="card">
+        <div class="card-label">${k.label}</div>
+        <div class="card-value ${k.color}">${k.value}</div>
+        <div class="card-sub">${k.sub}</div>
+      </div>
+    `).join('');
+
+    // Top Interests bars
+    const interests = data.topInterests || [];
+    const maxCount = interests[0]?.count || 1;
+    document.getElementById('interests-bars').innerHTML = interests.length
+      ? interests.map(i => `
+        <div class="bar-row">
+          <div class="bar-label">${escHtml(i.topic)}</div>
+          <div class="bar-track"><div class="bar-fill" style="width:${Math.round(i.count/maxCount*100)}%"></div></div>
+          <div class="bar-count">${i.count}</div>
+        </div>`).join('')
+      : '<span style="color:#8b949e;font-size:13px">No data yet</span>';
+
+    // Top Cities
+    const cities = data.topCities || [];
+    document.getElementById('cities-tbody').innerHTML = cities.length
+      ? cities.map((c, i) => `<tr><td>${i + 1}</td><td>${escHtml(c.city)}</td><td>${c.count}</td></tr>`).join('')
+      : '<tr><td colspan="3" style="color:#8b949e">No data yet</td></tr>';
+
+    // Recent Users
+    const users = data.recentUsers || [];
+    document.getElementById('users-tbody').innerHTML = users.length
+      ? users.map(u => `
+        <tr>
+          <td>${escHtml(u.name || '—')} <span style="color:#8b949e;font-size:11px">${escHtml(u.phone || '')}</span></td>
+          <td>${escHtml(u.city || '—')}</td>
+          <td>${u.messages}</td>
+          <td>${u.saves}</td>
+          <td>${u.lastSeen ? timeAgo(u.lastSeen) : '—'}</td>
+        </tr>`).join('')
+      : '<tr><td colspan="5" style="color:#8b949e">No users yet</td></tr>';
+
+    document.getElementById('dashboard').style.display = 'block';
+  }
+
+  function escHtml(s) {
+    return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  }
+
+  function timeAgo(ts) {
+    const diff = Date.now() - ts;
+    const m = Math.floor(diff / 60000);
+    if (m < 1) return 'just now';
+    if (m < 60) return `${m}m ago`;
+    const h = Math.floor(m / 60);
+    if (h < 24) return `${h}h ago`;
+    return `${Math.floor(h / 24)}d ago`;
+  }
+
+  // Auto-refresh every 30 seconds
+  loadData();
+  setInterval(loadData, 30000);
+</script>
+</body>
+</html>

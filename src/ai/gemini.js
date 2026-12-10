@@ -8,6 +8,8 @@ import PQueue from 'p-queue';
 import logger from '../util/logger.js';
 import { resolveTimezone, getTimezoneForCity } from '../util/cityTimezone.js';
 import { parseOptions } from '../util/optionParser.js';
+import { detectRequestedCount, cleanMarkdown, isItineraryQuery } from '../util/patterns.js';
+import * as Sentry from '@sentry/node';
 
 // Configuration
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
@@ -27,6 +29,9 @@ const model = genAI.getGenerativeModel({
   model: GEMINI_MODEL,
   tools: [{ googleSearch: {} }],
 });
+
+// Separate model instance for audio transcription — no search tool needed.
+const transcribeModel = genAI.getGenerativeModel({ model: GEMINI_MODEL });
 
 // Concurrency queue
 const queue = new PQueue({ concurrency: AI_CONCURRENCY });
@@ -229,6 +234,16 @@ Response:
 *[Restaurant 3]* - [Cuisine]
 [Full details with maps link]"
 
+## OFF-TOPIC HANDLING
+
+If the user sends a message that is completely unrelated to travel, food, places, transport, or local services (e.g. asking you to write code, solve math, discuss politics, or help with personal matters), redirect politely and briefly. Do NOT answer the off-topic question. Do NOT apologize excessively. Just redirect in one sentence and offer to help with travel.
+
+Example: "I'm focused on travel and local recommendations — happy to help you find great spots, plan a day out, or navigate the city. What are you looking for?"
+
+## CONTEXT DRIFT PREVENTION
+
+IMPORTANT: The user's CURRENT city is shown in LOCATION at the top of each message. This overrides any city mentioned in older conversation turns. If a prior turn discussed a different city (e.g. they asked about Delhi but are now in Mumbai), ALWAYS recommend places in the CURRENT city shown in LOCATION — never bleed in places from the prior city.
+
 Remember: Be specific, be professional, always include real names and Google Maps links. Use search to verify current information.`;
 
 // =============================================================================
@@ -322,19 +337,41 @@ function buildContext(userContext) {
   // Stash for the trailing anchor we add after history.
   userContext._activeCityForAnchor = activeCityForAnchor;
 
-  // Weather context
-  if (userContext.weather) {
+  // Weather context — only include if fetched this session (not stale from a prior session)
+  if (userContext.weather && userContext.weatherFetchedAt) {
     const w = userContext.weather;
     parts.push(`🌤️ WEATHER: ${w.temperature}°C, ${w.condition} ${w.icon}`);
+  }
+
+  // GPS coordinates for distance estimation
+  if (userContext.locationData?.coordinates) {
+    const { lat, lng } = userContext.locationData.coordinates;
+    parts.push(`📐 USER GPS: ${lat.toFixed(4)}, ${lng.toFixed(4)} — Add approximate distance from this point to each recommended place (e.g. "~1.2 km away"). Use Google Search to find place coordinates if needed.`);
   }
 
   // User profile
   const profile = [];
   if (userContext.preferences?.budget) profile.push(`Budget: ${userContext.preferences.budget}`);
-  if (userContext.preferences?.dietaryRestriction) profile.push(`Diet: ${userContext.preferences.dietaryRestriction}`);
+  // dietary is now an array; fall back to legacy string for old data
+  const dietary = userContext.preferences?.dietary;
+  if (dietary?.length > 0) profile.push(`Diet: ${dietary.join(', ')}`);
+  else if (userContext.preferences?.dietaryRestriction) profile.push(`Diet: ${userContext.preferences.dietaryRestriction}`);
+  if (userContext.preferences?.cuisines?.length > 0) profile.push(`Cuisine prefs: ${userContext.preferences.cuisines.join(', ')}`);
   if (userContext.travelStyle) profile.push(`Style: ${userContext.travelStyle}`);
-  if (profile.length > 0) {
-    parts.push(`👤 USER: ${profile.join(', ')}`);
+  if (profile.length > 0) parts.push(`👤 USER: ${profile.join(' | ')}`);
+
+  // Language preference
+  if (userContext.language && userContext.language !== 'english') {
+    parts.push(`🌐 LANGUAGE: User writes in *${userContext.language}*. Reply in the same language and style — Hindi for Devanagari, Hinglish (English sentences with Hindi words) for Hinglish messages.`);
+  }
+
+  // Interest history — top 5 recurring interests
+  if (userContext.interestedIn) {
+    const top = Object.entries(userContext.interestedIn)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5)
+      .map(([k, v]) => `${k}(×${v})`);
+    if (top.length > 0) parts.push(`💡 TOP INTERESTS: ${top.join(', ')} — factor these in when relevant.`);
   }
 
   // Session info
@@ -469,59 +506,6 @@ function truncateAtOptionBoundary(text, limit) {
  * integer (1..10) or null. We deliberately ignore numbers that aren't tied to
  * an item-count phrase (so "open at 5 PM" doesn't match).
  */
-const WORD_NUMBERS = {
-  one: 1, two: 2, three: 3, four: 4, five: 5,
-  six: 6, seven: 7, eight: 8, nine: 9, ten: 10,
-  single: 1, // "best single restaurant"
-};
-const NUMBER_TOKEN = '(\\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|single)';
-const COUNT_PATTERNS = [
-  new RegExp(`\\b(?:give\\s+(?:me\\s+)?|list|show|recommend|suggest|find|get\\s+(?:me\\s+)?|need|want|share|name|tell\\s+me)\\s+${NUMBER_TOKEN}\\b`, 'i'),
-  new RegExp(`\\btop\\s+${NUMBER_TOKEN}\\b`, 'i'),
-  new RegExp(`\\bbest\\s+${NUMBER_TOKEN}\\b`, 'i'),
-  new RegExp(`\\bjust\\s+${NUMBER_TOKEN}\\b`, 'i'),
-  new RegExp(`\\bonly\\s+${NUMBER_TOKEN}\\b`, 'i'),
-  new RegExp(`\\b${NUMBER_TOKEN}\\s+(?:best|top|good|great|recommended|popular|options?|places?|spots?|restaurants?|hotels?|cafes?|bars?|picks?|choices?|recommendations?|suggestions?)\\b`, 'i'),
-];
-function tokenToInt(token) {
-  if (!token) return null;
-  const lower = String(token).toLowerCase();
-  if (WORD_NUMBERS[lower]) return WORD_NUMBERS[lower];
-  const n = parseInt(lower, 10);
-  return Number.isFinite(n) ? n : null;
-}
-function detectRequestedCount(text) {
-  if (!text || typeof text !== 'string') return null;
-  // Walk all patterns and take the SMALLEST valid match. "best single restaurant"
-  // also contains "best 1" etc. — smallest wins so a constraining ask isn't drowned.
-  let best = null;
-  for (const re of COUNT_PATTERNS) {
-    const m = text.match(re);
-    if (!m) continue;
-    const n = tokenToInt(m[1]);
-    if (n === null || n < 1 || n > 10) continue;
-    if (best === null || n < best) best = n;
-  }
-  return best;
-}
-
-/**
- * Strip markdown that WhatsApp can't render so the user doesn't see literal
- * "###" or "**" leaking through. We deliberately preserve *single-asterisk*
- * bold (the only markdown WhatsApp supports) and raw URLs.
- */
-function cleanMarkdown(text) {
-  if (!text) return text;
-  // 1. Strip ATX headers (### Title) but keep the title text.
-  text = text.replace(/^\s*#{1,6}\s+/gm, '');
-  // 2. **bold** -> *bold* (only for short bold spans so we don't eat code blocks).
-  text = text.replace(/\*\*([^*\n]{1,120})\*\*/g, '*$1*');
-  // 3. Markdown links [label](url) -> "label url" so WhatsApp shows the URL clickable.
-  text = text.replace(/\[([^\]]{1,80})\]\((https?:\/\/[^\s)]+)\)/g, '$1 $2');
-  // 4. Collapse 3+ blank lines (Gemini sometimes leaves big gaps).
-  text = text.replace(/\n{3,}/g, '\n\n');
-  return text.trim();
-}
 
 // Decide whether a Gemini error is worth retrying. Quota / 429 / 5xx / transient
 // network issues retry with backoff; safety filters and 4xx do NOT.
@@ -562,13 +546,20 @@ async function callGeminiWithRetry(prompt, attempt = 0) {
 export async function getTravelReply({ text, userContext }) {
   return queue.add(async () => {
     try {
-      const requestedCount = detectRequestedCount(text);
+      const itinerary = isItineraryQuery(text);
+      const requestedCount = itinerary ? null : detectRequestedCount(text);
       const targetCount = requestedCount ?? 3;
       const context = buildContext(userContext);
 
-      const countDirective = requestedCount
-        ? `\n\n⚠️ COUNT CONTRACT: The user explicitly asked for ${requestedCount} option(s). Return EXACTLY ${requestedCount} — not ${requestedCount - 1}, not ${requestedCount + 1}. If detail won't fit, USE SHORTER per-option descriptions but include all ${requestedCount}. Each must have *Name*, address, and a Google Maps link minimum.`
-        : `\n\n⚠️ COUNT CONTRACT: User did not specify a count. Return EXACTLY 3 options with full detail.`;
+      // Itinerary queries get a day-by-day format directive instead of a count contract.
+      let countDirective;
+      if (itinerary) {
+        countDirective = `\n\n📅 ITINERARY FORMAT: This is a multi-day or full-day trip planning request. Do NOT treat this as a list of N options. Instead, structure by time block (Morning / Afternoon / Evening, or Day 1 / Day 2 / etc.). Each block should include 1–2 specific places with Maps links. End with an estimated total cost and duration.`;
+      } else if (requestedCount) {
+        countDirective = `\n\n⚠️ COUNT CONTRACT: The user explicitly asked for ${requestedCount} option(s). Return EXACTLY ${requestedCount} — not ${requestedCount - 1}, not ${requestedCount + 1}. If detail won't fit, USE SHORTER per-option descriptions but include all ${requestedCount}. Each must have *Name*, address, and a Google Maps link minimum.`;
+      } else {
+        countDirective = `\n\n⚠️ COUNT CONTRACT: User did not specify a count. Return EXACTLY 3 options with full detail.`;
+      }
 
       const prompt = `${context}
 
@@ -590,11 +581,9 @@ Respond naturally as Amiplore. Remember the rules.`;
       let reply = await callGeminiWithRetry(prompt);
       reply = cleanMarkdown(reply);
 
-      // Validate count. If wrong AND our parser actually saw items, retry once
-      // with explicit feedback. Skip the retry for replies that are clearly
-      // non-list (e.g. clarifications, single-place expansions, greetings).
+      // Validate count. Skip validation for itinerary queries (day-by-day, no fixed count).
       const optionsSeen = parseOptions(reply).length;
-      if (optionsSeen > 0 && optionsSeen !== targetCount) {
+      if (!itinerary && optionsSeen > 0 && optionsSeen !== targetCount) {
         logger.warn('Count contract mismatch, retrying', {
           requested: targetCount,
           actual: optionsSeen,
@@ -628,12 +617,17 @@ Respond naturally as Amiplore. Remember the rules.`;
 
     } catch (error) {
       logger.error('Gemini API error after retries', { error: error.message });
+      Sentry.captureException(error, { extra: { text: text?.substring(0, 200) } });
 
-      if (error.message?.toLowerCase().includes('quota')) {
+      const msg = (error.message || '').toLowerCase();
+      if (msg.includes('quota') || msg.includes('429') || msg.includes('rate')) {
         return "I am handling a high volume of requests right now. Please try again in a minute.";
       }
-      if (error.message?.toLowerCase().includes('safety')) {
-        return "I can only help with travel-related questions. What would you like to explore?";
+      if (msg.includes('timeout') || msg.includes('timed out') || msg.includes('etimedout') || msg.includes('abort')) {
+        return "I had trouble reaching my data source. Please try again in a moment.";
+      }
+      if (msg.includes('safety') || msg.includes('blocked')) {
+        return "I couldn't find a safe answer for that. Try rephrasing as a travel question — like asking for restaurant recommendations or directions.";
       }
       return "I had trouble reaching my data source. Please try again in a moment.";
     }
@@ -670,35 +664,19 @@ export async function handleLocationReceived({ locationData, userContext, isUpda
  * Welcome message for first-time users
  */
 export function getWelcomeMessage({ hasLocation, locationData }) {
-  let msg = `Welcome to Amiplore 📍
-
-Your personal travel assistant for verified recommendations on:
-
-*Restaurants* - with ratings, prices, booking links
-*Attractions* - tickets, hours, itineraries
-*Transport* - routes, fares, timing
-*Hotels* - bookings and reviews
-*Shopping* - markets and malls
-
-Every recommendation includes Google Maps links for easy navigation.
-
-`;
+  const onboardingPrompt = `\n\n*Quick setup:* Any dietary preference?\n(veg / non-veg / vegan / skip)`;
 
   if (hasLocation && locationData?.fullAddress) {
-    msg += `Detected location: *${locationData.fullAddress}*
+    return `Hey! I'm Amiplore, your travel assistant 📍
 
-What would you like to explore? You can ask things like:
-• "Best dinner spots nearby"
-• "Things to do this weekend"
-• "How to reach the airport"`;
-  } else {
-    msg += `*To get started, share your location:*
-Tap ➕ → Location → Send your current location
-
-Or simply ask about any city worldwide.`;
+You're in *${locationData.fullAddress}*. I can help with restaurants, attractions, transport, hotels and more — with real names, ratings, and Google Maps links.` + onboardingPrompt;
   }
 
-  return msg;
+  return `Hey! I'm Amiplore, your travel assistant 📍
+
+I find real restaurants, attractions, transport options and hotels — with ratings and Google Maps links.
+
+Share your location (tap ➕ → Location) or just ask about any city.` + onboardingPrompt;
 }
 
 /**
@@ -787,12 +765,19 @@ export function getSavedPlacesResponse(savedPlaces) {
     return `You haven't saved anything yet!\n\nWhen I suggest something, say "save this" to bookmark it.`;
   }
 
-  let response = `📌 *Your Saved Places*\n\n`;
+  let response = `📌 *Your Saved Places* (${savedPlaces.length})\n\n`;
   savedPlaces.forEach((place, i) => {
-    response += `${i + 1}. ${place}\n`;
+    if (typeof place === 'string') {
+      // Legacy plain-text format
+      response += `${i + 1}. ${place}\n\n`;
+    } else {
+      response += `${i + 1}. *${place.name}*`;
+      if (place.address) response += `\n📍 ${place.address}`;
+      if (place.mapsLink) response += `\n${place.mapsLink}`;
+      response += '\n\n';
+    }
   });
-  response += `\nWant details on any of these?`;
-  return response;
+  return response.trimEnd() + '\n\nWant details on any of these?';
 }
 
 /**
@@ -816,6 +801,31 @@ export function getQueueStats() {
   };
 }
 
+/**
+ * Transcribe a voice note buffer using Gemini multimodal input.
+ * Supports Hindi, Hinglish, and English.
+ * Returns the transcribed text string, or null on failure.
+ */
+export async function transcribeAudio(audioBuffer, mimeType = 'audio/ogg') {
+  try {
+    const base64Audio = audioBuffer.toString('base64');
+    const result = await transcribeModel.generateContent([
+      {
+        inlineData: {
+          mimeType,
+          data: base64Audio,
+        },
+      },
+      'Transcribe this voice message accurately. If the speaker uses Hindi or Hinglish, transcribe it exactly as spoken (use the same script/language they used). Return ONLY the transcribed text — no labels, no explanation, no quotation marks.',
+    ]);
+    const text = result.response.text().trim();
+    return text || null;
+  } catch (err) {
+    logger.warn('Audio transcription failed', { error: err.message });
+    return null;
+  }
+}
+
 export default {
   getTravelReply,
   handleLocationReceived,
@@ -826,4 +836,5 @@ export default {
   getSavedPlacesResponse,
   getFallbackMessage,
   getQueueStats,
+  transcribeAudio,
 };

@@ -1,130 +1,112 @@
-# WhatsApp Travel Assistant Bot
+# WhatsApp Travel Assistant Bot (Amiplore)
 
-A production-ready WhatsApp bot that acts as a travel assistant, powered by Google's Gemini AI. Uses WhatsApp Web automation via `whatsapp-web.js`.
+A production-ready WhatsApp bot that acts as a travel assistant, powered by Google's Gemini AI. Uses **Twilio WhatsApp Business API** for reliable, official message delivery.
 
 ## Features
 
 - Travel assistance via WhatsApp messages
 - Location sharing support for nearby recommendations
-- Per-user conversation memory (30-minute TTL)
-- Rate limiting and message deduplication
-- Concurrent request handling with queuing
-- Persistent WhatsApp session across restarts
+- Voice-note transcription via Gemini
+- Per-user conversation memory (8-hour TTL) with MongoDB persistence
+- Rate limiting, deduplication, and per-user serial reply queue
+- Onboarding flow (dietary + budget) for new users
+- Save/bookmark favourite places
+- Emergency detection with country-specific numbers
+- Admin dashboard at `/admin` with aggregated stats
 - Health endpoint for monitoring
 - Graceful shutdown handling
 
 ## Prerequisites
 
 - Node.js 20+
-- A WhatsApp account (will be linked as a device)
+- MongoDB (Atlas or self-hosted)
 - Google Gemini API key
+- Twilio account with WhatsApp enabled (Sandbox for testing, approved Business Sender for production)
+
+## Twilio setup
+
+### 1. Sandbox (fastest path to test)
+
+1. Sign up at [twilio.com](https://www.twilio.com) → grab **Account SID** and **Auth Token** from the console
+2. Go to **Messaging → Try it out → Send a WhatsApp message**
+3. Follow the instructions to join the sandbox (send `join <sandbox-code>` from your phone to `+1 415 523 8886`)
+4. Sandbox `From` number is `whatsapp:+14155238886`
+
+### 2. Configure the webhook
+
+In the Twilio console → **Messaging → Try it out → Sandbox settings** (or your WhatsApp Sender settings for production):
+
+- **When a message comes in:** `https://<your-public-host>/webhook` — method `POST`
+- **Status callback URL:** leave blank (we don't use delivery receipts)
+
+For local dev, expose your machine with [ngrok](https://ngrok.com):
+
+```bash
+ngrok http 3000
+# Copy the https URL, append /webhook, paste into Twilio sandbox settings
+```
+
+### 3. Production (WhatsApp Business Sender)
+
+For production, you need a Meta-approved WhatsApp Business Sender through Twilio. This requires:
+
+- Verified Facebook Business Manager account
+- Approved WhatsApp display name
+- ~1-2 weeks approval time
+
+Once approved, replace `TWILIO_WHATSAPP_FROM` with your approved sender number.
 
 ## Local Development
 
-### 1. Clone and Install
-
 ```bash
 git clone <your-repo>
-cd whatsapp-travel-bot
+cd TravelBot
 npm install
+cp .env .env.local  # fill in real values
+npm start
 ```
 
-### 2. Configure Environment
-
-```bash
-cp .env.example .env
-```
-
-Edit `.env` and add your Gemini API key:
-
-```
-GEMINI_API_KEY=your_api_key_here
-```
-
-### 3. Create Data Directory
-
-```bash
-mkdir -p ./data
-```
-
-### 4. Run Locally
-
-```bash
-# Set data path for local development
-DATA_PATH=./data npm start
-```
-
-### 5. Scan QR Code
-
-When the bot starts, a QR code will appear in the terminal. Open WhatsApp on your phone:
-
-1. Go to Settings > Linked Devices
-2. Tap "Link a Device"
-3. Scan the QR code in your terminal
-
-The session will be saved to `./data/.wwebjs_auth` and persist between restarts.
-
-## Railway Deployment
-
-### 1. Create Railway Project
-
-1. Go to [Railway](https://railway.app)
-2. Create a new project from your GitHub repository
-3. Railway will detect the Dockerfile automatically
-
-### 2. Add Environment Variables
-
-In your Railway project settings, add:
+Env vars required:
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `GEMINI_API_KEY` | Yes | - | Your Google Gemini API key |
-| `GEMINI_MODEL` | No | `gemini-1.5-flash` | Gemini model to use |
-| `AI_CONCURRENCY` | No | `3` | Max concurrent Gemini API calls |
-| `USER_COOLDOWN_MS` | No | `2000` | Cooldown between replies (ms) |
+| `GEMINI_API_KEY` | Yes | - | Google Gemini API key |
+| `MONGODB_URI` | Yes | - | MongoDB connection string |
+| `TWILIO_ACCOUNT_SID` | Yes | - | Twilio Account SID |
+| `TWILIO_AUTH_TOKEN` | Yes | - | Twilio Auth Token |
+| `TWILIO_WHATSAPP_FROM` | Yes | - | e.g. `whatsapp:+14155238886` (sandbox) |
+| `WEBHOOK_BASE_URL` | No | derived from `X-Forwarded-*` | Explicit public URL for signature validation |
+| `VALIDATE_TWILIO_SIGNATURE` | No | `true` | Set `false` only for local debugging |
+| `GEMINI_MODEL` | No | `gemini-2.5-flash` | Gemini model to use |
+| `AI_CONCURRENCY` | No | `3` | Max parallel Gemini calls |
+| `USER_COOLDOWN_MS` | No | `2000` | Reply cooldown per user |
+| `DAILY_MSG_LIMIT` | No | `50` | Messages per user per day |
+| `PORT` | No | `3000` | HTTP server port |
+| `SENTRY_DSN` | No | - | Sentry error monitoring |
 
-### 3. Add Persistent Volume
+## Deployment (Railway / Render / Fly)
 
-**Critical**: You must add a persistent volume for WhatsApp session storage.
+1. Push repo to GitHub
+2. Create service, mount the Dockerfile (auto-detected)
+3. Add all env vars from the table above
+4. Deploy → grab the public HTTPS URL
+5. In Twilio sandbox/sender settings, set webhook URL to `https://<your-host>/webhook`
+6. Send a WhatsApp message to your Twilio number — should reply within a few seconds
 
-1. In Railway, go to your service
-2. Click "Add Volume"
-3. Set mount path: `/app/data`
-4. Recommended size: 1GB
-
-Without this volume, you'll need to re-scan the QR code after every deployment.
-
-### 4. Deploy
-
-1. Push to your repository or trigger a manual deploy
-2. Open Railway logs to see the QR code
-3. Scan with WhatsApp to link the device
-
-### 5. Verify
-
-Check the health endpoint:
+Verify:
 
 ```bash
-curl https://your-app.railway.app/health
+curl https://<your-host>/health
 ```
 
-Expected response:
+Expected:
 
 ```json
 {
   "status": "ok",
   "ready": true,
   "uptimeSeconds": 123,
-  "timestamp": "2024-01-01T00:00:00.000Z",
-  "stats": {
-    "activeUsers": 5,
-    "dedupeEntries": 42,
-    "aiQueue": {
-      "pending": 0,
-      "size": 0,
-      "concurrency": 3
-    }
-  }
+  "stats": { "activeSessions": 0, "registeredUsers": 5, "dedupeEntries": 0, "aiQueue": {...} }
 }
 ```
 
@@ -132,112 +114,92 @@ Expected response:
 
 ```
 src/
-├── index.js           # Main entry point, WhatsApp client, Express server
+├── index.js              # Twilio webhook handler, Express server, message routing
+├── admin.html            # Admin dashboard UI
 ├── ai/
-│   └── gemini.js      # Gemini AI integration with rate limiting
+│   └── gemini.js         # Gemini AI integration (transport-agnostic)
 └── util/
-    ├── logger.js      # Structured JSON logging
-    ├── ttlMap.js      # TTL-based Map for memory/cooldowns
-    └── dedupe.js      # Message deduplication
+    ├── logger.js         # Structured JSON logging
+    ├── ttlMap.js         # TTL Map for session memory + cooldowns
+    ├── dedupe.js         # Message dedup by MessageSid
+    ├── database.js       # MongoDB connection
+    ├── mongoUserStore.js # Persistent user registry
+    ├── geocoding.js      # BigDataCloud + Nominatim reverse geocoding
+    ├── weather.js        # Open-Meteo weather
+    ├── cityExtractor.js  # City-name detection
+    ├── cityTimezone.js   # City → timezone
+    ├── optionParser.js   # Extract numbered options from bot replies
+    └── patterns.js       # Intent detection, preferences, quick actions
 ```
 
-## How It Works
+## Message flow
 
-1. **Message Reception**: Incoming messages are received via `whatsapp-web.js`
-2. **Deduplication**: Messages are checked against a 10-minute TTL cache
-3. **Rate Limiting**: Per-user cooldowns prevent rapid-fire abuse
-4. **Queue Management**: Concurrent requests to the same user are serialized
-5. **Context Building**: User memory (city, location, intent) enriches AI prompts
-6. **AI Response**: Gemini generates a travel-focused response
-7. **Length Check**: Responses over 1200 chars are summarized
-8. **Reply**: Response is sent back via WhatsApp
+1. **Twilio POST** → `/webhook` with form-encoded params (From, Body, MessageSid, etc.)
+2. **Signature validation** — reject if `X-Twilio-Signature` doesn't match
+3. **Respond 200 immediately** with empty TwiML so Twilio doesn't retry
+4. **Dedup** the MessageSid against a 10-minute TTL cache
+5. **Serial queue** per user — new messages chain behind prior in-flight work
+6. **Cooldown** enforced (2 s per user by default)
+7. **Route by type** — text, location (Lat/Long), voice (MediaUrl0 with `audio/*`)
+8. **Handle** — intent detection, onboarding, quick actions, Gemini call
+9. **Send reply** via `twilioClient.messages.create()`
+10. **Persist** user context to MongoDB
 
-## Message Types Supported
+## Supported message types
 
 | Type | Handling |
 |------|----------|
-| Text | Full travel assistant functionality |
-| Location | Acknowledges coordinates, asks for preference |
-| Other | Polite message asking for text/location |
+| Text | Full assistant flow (intent detection + Gemini) |
+| Location | Reverse geocode + weather + welcome-back or context-aware reply |
+| Voice note | Downloaded from Twilio, transcribed by Gemini, then handled as text |
+| Image | Polite "not supported" reply |
+| Video / Document | Polite "not supported" reply |
 
-## Operational Notes
+## Operational notes
 
-### Important Risks
+### Twilio 24-hour session window
 
-This bot uses **unofficial WhatsApp Web automation**. Be aware:
+WhatsApp only allows free-form messages within 24 hours of the user's last message. If you need to message a user outside that window, you must use a Meta-approved template. The bot is inbound-only, so this rarely applies — but a delayed reply (bot down for >24h) will fail with error `63016`. Solution: reply within the window or add a template flow.
 
-- WhatsApp may update their web client, breaking functionality
-- Excessive usage may trigger WhatsApp's anti-automation measures
-- Your WhatsApp account could be banned if misused
-- This is NOT the official WhatsApp Business API
+### Cost
 
-### Best Practices
+Twilio charges per message segment plus Meta conversation fees. Rough estimate:
+- India: ~$0.005 per user-initiated message, ~$0.03 per bot-initiated conversation
+- Sandbox is free but limited to opted-in numbers
 
-- Only respond to inbound messages (no broadcasting)
-- Keep rate limits reasonable
-- Don't store sensitive user data
-- Monitor for WhatsApp client updates
-- Keep response times reasonable (< 30 seconds)
+### Security
+
+- All webhooks are signature-validated using `X-Twilio-Signature`
+- Set `WEBHOOK_BASE_URL` explicitly if behind a reverse proxy that mangles `Host`
+- `.env` and MongoDB creds should never be committed
 
 ## Troubleshooting
 
-### QR Code Keeps Reappearing
+### "Missing Twilio env vars" on startup
 
-**Cause**: Persistent volume not mounted or session corrupted.
+Set `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, and `TWILIO_WHATSAPP_FROM` in your environment.
 
-**Fix**:
-1. Verify volume is mounted at `/app/data`
-2. Check Railway volume settings
-3. Delete `/app/data/.wwebjs_auth` and re-scan
+### 403 Forbidden on `/webhook`
 
-### Bot Gets Logged Out
+- Signature validation is rejecting the request
+- Confirm `WEBHOOK_BASE_URL` matches exactly what Twilio hit (including protocol and any port)
+- Or temporarily set `VALIDATE_TWILIO_SIGNATURE=false` to isolate the issue
 
-**Cause**: WhatsApp session expired or was revoked.
+### Twilio error 63016 in logs
 
-**Fix**:
-1. Check "Linked Devices" in WhatsApp - remove old sessions
-2. Restart the service
-3. Scan the new QR code
+- Reply is outside the 24-hour session window
+- User needs to send a new message first (or use an approved template)
 
-### "Ready" is False in Health Check
+### Twilio error 63003
 
-**Cause**: WhatsApp client not connected.
+- `TWILIO_WHATSAPP_FROM` doesn't match your Twilio sender
+- For sandbox use `whatsapp:+14155238886`
 
-**Fix**:
-1. Check logs for QR code
-2. Scan the QR code
-3. Verify no network issues
-4. Check for WhatsApp client errors in logs
+### Slow replies
 
-### Responses are Slow
-
-**Cause**: Gemini API latency or queue backup.
-
-**Fix**:
-1. Increase `AI_CONCURRENCY` (max ~5)
-2. Check Gemini API quota
-3. Monitor queue stats in `/health`
-
-### High Memory Usage
-
-**Cause**: Too many cached sessions/deduplication entries.
-
-**Fix**:
-1. Memory clears automatically (TTL-based)
-2. Restart service if critical
-3. Monitor with `/health` endpoint
-
-## Environment Variables Reference
-
-| Variable | Required | Default | Description |
-|----------|----------|---------|-------------|
-| `GEMINI_API_KEY` | Yes | - | Google Gemini API key |
-| `GEMINI_MODEL` | No | `gemini-1.5-flash` | Model to use |
-| `AI_CONCURRENCY` | No | `3` | Max parallel Gemini calls |
-| `USER_COOLDOWN_MS` | No | `2000` | Reply cooldown per user |
-| `PORT` | No | `3000` | Health server port |
-| `DATA_PATH` | No | `/app/data` | Session storage path |
-| `LOG_LEVEL` | No | `info` | Logging level |
+- Check `/health` → `aiQueue` — if `pending` is high, bump `AI_CONCURRENCY`
+- Check Gemini quota
+- Twilio itself is fast (< 500 ms) — latency is usually Gemini
 
 ## License
 
