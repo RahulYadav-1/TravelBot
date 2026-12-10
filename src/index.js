@@ -180,6 +180,7 @@ function saveLastSuggestion(userContext) {
  * First fetches the download URL, then downloads the binary content.
  */
 async function downloadMetaMedia(mediaId) {
+  if (!mediaId) return null;
   const urlRes = await fetch(`https://graph.facebook.com/v21.0/${mediaId}`, {
     headers: { Authorization: `Bearer ${META_ACCESS_TOKEN}` },
   });
@@ -205,6 +206,7 @@ async function sendReply(to, text) {
   const body = text.length > WA_MAX_CHARS
     ? text.substring(0, WA_MAX_CHARS - 1) + '…'
     : text;
+  if (!to) throw new Error('sendReply: missing recipient');
   // Meta expects bare number without whatsapp:+ prefix
   const metaTo = to.replace(/^whatsapp:\+?/, '');
   try {
@@ -467,7 +469,7 @@ async function processMessage(params, userId) {
 }
 
 /**
- * Route the inbound Twilio webhook to the right handler based on payload shape.
+ * Route the inbound Meta webhook to the right handler based on message type.
  * Text vs. location vs. media are the three real branches; everything else is
  * either ignored or returned with a polite unsupported-type message.
  */

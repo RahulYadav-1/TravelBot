@@ -8,7 +8,7 @@ import logger from './logger.js';
 
 const BDC_URL  = 'https://api.bigdatacloud.net/data/reverse-geocode-client';
 const NOM_URL  = 'https://nominatim.openstreetmap.org/reverse';
-const USER_AGENT = 'Amiplore/1.0';
+const USER_AGENT = 'Amiplore/1.0 (travel bot; contact: jpcapitalinvestments1@gmail.com)';
 
 const geocodeCache = new Map();
 const CACHE_TTL = 60 * 60 * 1000; // 1 hour
