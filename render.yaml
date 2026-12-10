@@ -11,13 +11,11 @@ services:
         sync: false
       - key: MONGODB_URI
         sync: false
-      - key: TWILIO_ACCOUNT_SID
+      - key: META_ACCESS_TOKEN
         sync: false
-      - key: TWILIO_AUTH_TOKEN
+      - key: META_PHONE_NUMBER_ID
         sync: false
-      - key: TWILIO_WHATSAPP_FROM
-        sync: false
-      - key: WEBHOOK_BASE_URL
+      - key: META_VERIFY_TOKEN
         sync: false
       - key: GEMINI_MODEL
         value: gemini-2.5-flash
@@ -27,9 +25,5 @@ services:
         value: 2000
       - key: DAILY_MSG_LIMIT
         value: 50
-      - key: VALIDATE_TWILIO_SIGNATURE
-        value: true
-      - key: META_VERIFY_TOKEN
-        sync: false
       - key: SENTRY_DSN
         sync: false

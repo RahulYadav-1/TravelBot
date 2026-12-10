@@ -1,15 +1,14 @@
 /**
  * WhatsApp Travel Assistant Bot - Amiplore
- * Twilio WhatsApp Business API adapter.
+ * Meta Cloud API adapter.
  *
- * Inbound: Twilio POSTs webhooks to /webhook (form-urlencoded).
- * Outbound: Twilio REST API (messages.create) — no persistent socket needed.
+ * Inbound: Meta POSTs webhooks to /webhook (JSON).
+ * Outbound: Meta Cloud API (graph.facebook.com) — no persistent socket needed.
  */
 
 import 'dotenv/config';
 import * as Sentry from '@sentry/node';
 import express from 'express';
-import twilio from 'twilio';
 import {
   getTravelReply,
   handleLocationReceived,
@@ -49,18 +48,14 @@ const DAILY_MSG_LIMIT = parseInt(process.env.DAILY_MSG_LIMIT, 10) || 50;
 // WhatsApp text limit is 4096; keep margin for safety.
 const WA_MAX_CHARS = 4000;
 
-const TWILIO_ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID;
-const TWILIO_AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN;
-const TWILIO_WHATSAPP_FROM = process.env.TWILIO_WHATSAPP_FROM; // e.g. 'whatsapp:+14155238886'
-// Sandbox and prod both work; only set to 'false' when debugging locally with a fake payload.
-const VALIDATE_TWILIO_SIGNATURE = process.env.VALIDATE_TWILIO_SIGNATURE !== 'false';
+const META_ACCESS_TOKEN = process.env.META_ACCESS_TOKEN;
+const META_PHONE_NUMBER_ID = process.env.META_PHONE_NUMBER_ID;
+const META_VERIFY_TOKEN = process.env.META_VERIFY_TOKEN;
 
-if (!TWILIO_ACCOUNT_SID || !TWILIO_AUTH_TOKEN || !TWILIO_WHATSAPP_FROM) {
-  console.error('Missing Twilio env vars. Required: TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_WHATSAPP_FROM');
+if (!META_ACCESS_TOKEN || !META_PHONE_NUMBER_ID) {
+  console.error('Missing Meta env vars. Required: META_ACCESS_TOKEN, META_PHONE_NUMBER_ID');
   process.exit(1);
 }
-
-const twilioClient = twilio(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN);
 
 // =============================================================================
 // State
@@ -177,80 +172,67 @@ function saveLastSuggestion(userContext) {
 }
 
 // =============================================================================
-// Twilio helpers
+// Meta Cloud API helpers
 // =============================================================================
 
 /**
- * Download media that Twilio hosts on api.twilio.com. Requires basic auth
- * (Account SID + Auth Token). Twilio media URLs 301-redirect to a signed
- * CDN link; fetch follows redirects automatically.
+ * Download media from Meta's servers using the media ID.
+ * First fetches the download URL, then downloads the binary content.
  */
-async function downloadTwilioMedia(url) {
-  const auth = Buffer.from(`${TWILIO_ACCOUNT_SID}:${TWILIO_AUTH_TOKEN}`).toString('base64');
-  const res = await fetch(url, { headers: { Authorization: `Basic ${auth}` } });
-  if (!res.ok) {
-    logger.warn('Twilio media download failed', { status: res.status, url });
+async function downloadMetaMedia(mediaId) {
+  const urlRes = await fetch(`https://graph.facebook.com/v21.0/${mediaId}`, {
+    headers: { Authorization: `Bearer ${META_ACCESS_TOKEN}` },
+  });
+  if (!urlRes.ok) {
+    logger.warn('Meta media URL fetch failed', { status: urlRes.status, mediaId });
     return null;
   }
-  return Buffer.from(await res.arrayBuffer());
+  const { url } = await urlRes.json();
+  const mediaRes = await fetch(url, {
+    headers: { Authorization: `Bearer ${META_ACCESS_TOKEN}` },
+  });
+  if (!mediaRes.ok) {
+    logger.warn('Meta media download failed', { status: mediaRes.status, mediaId });
+    return null;
+  }
+  return Buffer.from(await mediaRes.arrayBuffer());
 }
 
 /**
- * Send a WhatsApp reply via Twilio REST API. Text is truncated to WhatsApp's
- * 4096-char limit (we leave a small margin) — the Gemini layer already keeps
- * replies well under this in practice, but this is our last line of defense.
+ * Send a WhatsApp reply via Meta Cloud API.
  */
 async function sendReply(to, text) {
   const body = text.length > WA_MAX_CHARS
     ? text.substring(0, WA_MAX_CHARS - 1) + '…'
     : text;
+  // Meta expects bare number without whatsapp:+ prefix
+  const metaTo = to.replace(/^whatsapp:\+?/, '');
   try {
-    const msg = await twilioClient.messages.create({
-      from: TWILIO_WHATSAPP_FROM,
-      to,
-      body,
+    const res = await fetch(`https://graph.facebook.com/v21.0/${META_PHONE_NUMBER_ID}/messages`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${META_ACCESS_TOKEN}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        messaging_product: 'whatsapp',
+        to: metaTo,
+        type: 'text',
+        text: { body },
+      }),
     });
-    return msg.sid;
+    if (!res.ok) {
+      const err = await res.json();
+      logger.error('Meta send failed', { to, error: JSON.stringify(err) });
+      Sentry.captureException(new Error(JSON.stringify(err)), { extra: { to } });
+      throw new Error(JSON.stringify(err));
+    }
+    const data = await res.json();
+    return data.messages?.[0]?.id;
   } catch (err) {
-    // Twilio error codes: https://www.twilio.com/docs/api/errors
-    // 63016 = message outside 24h session window (needs approved template)
-    // 63003 = channel not found (wrong From number)
-    logger.error('Twilio send failed', {
-      to,
-      code: err.code,
-      status: err.status,
-      error: err.message,
-    });
-    Sentry.captureException(err, { extra: { to, code: err.code } });
+    logger.error('Meta send error', { to, error: err.message });
     throw err;
   }
-}
-
-/**
- * Verify the request actually came from Twilio using X-Twilio-Signature.
- * Behind a reverse proxy (Railway/Render), req.protocol may lie — support an
- * explicit WEBHOOK_BASE_URL override, and fall back to X-Forwarded-* headers.
- */
-function twilioSignatureMiddleware(req, res, next) {
-  if (!VALIDATE_TWILIO_SIGNATURE) return next();
-
-  const signature = req.header('X-Twilio-Signature');
-  if (!signature) {
-    logger.warn('Missing X-Twilio-Signature');
-    return res.status(403).send('Forbidden');
-  }
-
-  const proto = req.header('x-forwarded-proto') || req.protocol;
-  const host = req.header('x-forwarded-host') || req.get('host');
-  const base = process.env.WEBHOOK_BASE_URL || `${proto}://${host}`;
-  const url = base + req.originalUrl;
-
-  const valid = twilio.validateRequest(TWILIO_AUTH_TOKEN, signature, url, req.body);
-  if (!valid) {
-    logger.warn('Invalid Twilio signature', { url, signaturePresent: true });
-    return res.status(403).send('Forbidden');
-  }
-  next();
 }
 
 // =============================================================================
@@ -258,21 +240,66 @@ function twilioSignatureMiddleware(req, res, next) {
 // =============================================================================
 
 async function handleInboundWebhook(req, res) {
-  // Respond immediately with empty TwiML so Twilio doesn't retry.
-  // We do all real work asynchronously and send the reply via REST API.
-  res.type('text/xml').status(200).send('<Response></Response>');
+  // Acknowledge immediately — Meta retries if it doesn't get 200 within 20s.
+  res.sendStatus(200);
+
+  const body = req.body;
+  if (body?.object !== 'whatsapp_business_account') return;
+
+  const value = body.entry?.[0]?.changes?.[0]?.value;
+  if (!value?.messages?.length) return; // status updates, read receipts, etc.
+
+  const message = value.messages[0];
+  const contact = value.contacts?.[0];
+
+  const from = message.from; // bare number e.g. "917007483145"
+  const messageId = message.id;
+  const profileName = contact?.profile?.name || null;
+
+  // Normalise to internal params shape (mirrors what Twilio used to send)
+  const params = {
+    From: `whatsapp:+${from}`,
+    WaId: from,
+    MessageSid: messageId,
+    ProfileName: profileName,
+    NumMedia: '0',
+    Body: '',
+    Latitude: null,
+    Longitude: null,
+    MediaUrl0: null,
+    MediaContentType0: null,
+  };
+
+  if (message.type === 'text') {
+    params.Body = message.text?.body || '';
+  } else if (message.type === 'location') {
+    params.Latitude = message.location?.latitude;
+    params.Longitude = message.location?.longitude;
+  } else if (message.type === 'audio') {
+    params.NumMedia = '1';
+    params.MediaUrl0 = message.audio?.id;
+    params.MediaContentType0 = (message.audio?.mime_type || 'audio/ogg').split(';')[0].trim();
+  } else if (message.type === 'image') {
+    params.NumMedia = '1';
+    params.MediaUrl0 = message.image?.id;
+    params.MediaContentType0 = (message.image?.mime_type || 'image/jpeg').split(';')[0].trim();
+  } else if (message.type === 'video') {
+    params.NumMedia = '1';
+    params.MediaUrl0 = message.video?.id;
+    params.MediaContentType0 = (message.video?.mime_type || 'video/mp4').split(';')[0].trim();
+  } else if (message.type === 'document') {
+    params.NumMedia = '1';
+    params.MediaUrl0 = message.document?.id;
+    params.MediaContentType0 = (message.document?.mime_type || 'application/octet-stream').split(';')[0].trim();
+  }
 
   if (!isReady) {
-    logger.warn('Webhook received before app ready — dropping', { messageId: req.body?.MessageSid });
+    logger.warn('Webhook received before app ready — dropping', { messageId });
     return;
   }
 
-  const params = req.body || {};
-  const from = params.From;
-  const messageId = params.MessageSid;
-
   if (!from || !messageId) {
-    logger.warn('Webhook missing From/MessageSid', { params });
+    logger.warn('Webhook missing from/messageId', { from, messageId });
     return;
   }
 
@@ -282,8 +309,8 @@ async function handleInboundWebhook(req, res) {
     return;
   }
 
-  const userId = from;
-  logger.info('Received message', { from: userId, messageId });
+  const userId = params.From;
+  logger.info('Received message', { from: userId, messageId, type: message.type });
 
   // Per-user serial queue — same shape as Baileys version so no two replies
   // race for the same user, and inflight cleanup is safe under concurrent
@@ -720,7 +747,7 @@ async function handleVoiceMessage(mediaUrl, mimeType, userContext, isFirstEverMe
   try {
     logger.info('Processing voice note', { mimeType });
 
-    const buffer = await downloadTwilioMedia(mediaUrl);
+    const buffer = await downloadMetaMedia(mediaUrl);
     if (!buffer || buffer.length === 0) {
       return "I couldn't download that voice note. Please try again or just type your question.";
     }
@@ -868,7 +895,7 @@ app.use(express.urlencoded({ extended: false }));
 app.use(express.json());
 
 app.get('/', (req, res) => {
-  res.send('Amiplore WhatsApp Bot (Twilio) is running! 🌍');
+  res.send('Amiplore WhatsApp Bot (Meta Cloud API) is running! 🌍');
 });
 
 // Meta Cloud API webhook verification (GET)
@@ -883,7 +910,7 @@ app.get('/webhook', (req, res) => {
   res.sendStatus(403);
 });
 
-app.post('/webhook', twilioSignatureMiddleware, handleInboundWebhook);
+app.post('/webhook', handleInboundWebhook);
 
 app.get('/health', (req, res) => {
   res.json({
@@ -919,7 +946,7 @@ app.get('/stats', (req, res) => {
   res.json({
     timestamp: new Date().toISOString(),
     uptime: formatUptime(Date.now() - startTime),
-    whatsapp: { transport: 'twilio', ready: isReady },
+    whatsapp: { transport: 'meta', ready: isReady },
     users: {
       total: userRegistry?.size ?? 0,
       activeSessions: userMemory.size,
@@ -994,7 +1021,7 @@ app.get('/admin/data', (req, res) => {
   res.json({
     timestamp: new Date().toISOString(),
     uptime: formatUptime(Date.now() - startTime),
-    whatsapp: { transport: 'twilio', ready: isReady },
+    whatsapp: { transport: 'meta', ready: isReady },
     users: { total: userRegistry?.size ?? 0, activeSessions: userMemory.size },
     messages: { today: totalMsgsToday, allTime: totalMsgsAllTime, dailyLimit: DAILY_MSG_LIMIT },
     feedback: {
@@ -1068,12 +1095,11 @@ async function main() {
     logger.info('Sentry error monitoring enabled');
   }
 
-  logger.info('Starting Amiplore WhatsApp Bot (Twilio)', {
+  logger.info('Starting Amiplore WhatsApp Bot (Meta Cloud API)', {
     nodeVersion: process.version,
     port: PORT,
     cooldownMs: USER_COOLDOWN_MS,
-    twilioFrom: TWILIO_WHATSAPP_FROM,
-    signatureValidation: VALIDATE_TWILIO_SIGNATURE,
+    phoneNumberId: META_PHONE_NUMBER_ID,
   });
 
   const db = await connectDB();
@@ -1083,7 +1109,7 @@ async function main() {
   app.listen(PORT, '0.0.0.0', () => {
     logger.info('HTTP server listening', { port: PORT });
     isReady = true;
-    logger.info('Ready to receive Twilio webhooks at POST /webhook');
+    logger.info('Ready to receive Meta webhooks at POST /webhook');
   });
 }
 
